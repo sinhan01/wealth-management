@@ -8,6 +8,8 @@ let leadManager;
 let opportunityManager;
 let loanManager;
 let caseManager;
+let cadenceManager;     // cadence enrollment / pause / resume / remove (cadenceManager.js)
+let automationManager;  // group propagation, auto cases, wall-off, BD-For cleanup (automation.js)
 let currentStep = 1;
 let currentCampaignId = null;
 let currentLeadId = null;
@@ -45,6 +47,14 @@ async function initApp() {
         caseManager = new CaseManager(db);
         await loanManager.initSequences();
         await caseManager.initSequences();
+
+        // Record-triggered rules (run after every lead / opportunity write)
+        cadenceManager = new CadenceManager(db);
+        cadenceManager.register();
+        automationManager = new AutomationManager(db);
+        automationManager.register();
+        // Issue any cadence steps that fell due while the app was closed
+        try { await cadenceManager.processDueSteps(); } catch (e) { console.error('Cadence step run failed:', e); }
 
         await loadAllData();
         updateDashboard();
@@ -110,6 +120,7 @@ async function clearAllData() {
         await db.clearStore('examsRequested');
         await db.clearStore('caseTeamMembers');
         await db.clearStore('caseContactRoles');
+        if (db.db.objectStoreNames.contains('accountRelationships')) await db.clearStore('accountRelationships');
 
         await loadAllData();
         updateDashboard();
@@ -541,12 +552,22 @@ function renderLeadTable() {
         return;
     }
 
+    // Optional sort by lead score (highest first, closed leads last)
+    if (document.getElementById('leadSortScore')?.checked) {
+        const scoreOf = l => {
+            const r = LeadScoring.score(l, allProspects.find(p => p.id === l.relatedAccountId));
+            return r.closed ? r.score - 1000 : r.score;
+        };
+        leads = leads.map(l => [scoreOf(l), l]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
+    }
+
     try {
         container.innerHTML = `
         <table class="data-table">
             <thead>
                 <tr>
                     <th>Prospect Name</th>
+                    <th>Score</th>
                     <th>Campaign</th>
                     <th>Status</th>
                     <th>Owner</th>
@@ -564,6 +585,7 @@ function renderLeadTable() {
                             <strong>${prospectName}</strong>
                             ${prospect ? `<br><small style="color: var(--gray-500);">${prospect.firmName}</small>` : ''}
                         </td>
+                        <td>${LeadScoring.badgeHtml(LeadScoring.score(lead, prospect))}</td>
                         <td>${lead.campaignName || 'N/A'}</td>
                         <td><span class="badge">${lead.leadStatus}</span></td>
                         <td>${ownerUser ? ownerUser.name : 'Unassigned'}</td>
@@ -3767,6 +3789,10 @@ async function viewLeadDetail(leadId) {
             </div>
         `;
 
+        // Lead score breakdown
+        const scoreEl = document.getElementById('leadScorePanel');
+        if (scoreEl) scoreEl.innerHTML = LeadScoring.panelHtml(LeadScoring.score(lead, prospect));
+
         // Render cadence, team, and activity panels
         await renderCadencePanel(lead);
         await renderLeadTeamPanel(lead.id);
@@ -4179,20 +4205,40 @@ async function renderCadencePanel(lead) {
     if (!el) return;
     const removed = !!lead.removedFromCadence;
     const stamp = lead.dateRemovedFromCadence ? new Date(lead.dateRemovedFromCadence).toLocaleDateString() : null;
+    const t = lead.cadenceTracker;
+    const stateCls = { Running: 'badge-active', Paused: 'badge-draft', Removed: 'badge-closed', Completed: 'badge-completed' };
+    const fmt = d => d ? new Date(d).toLocaleDateString() : '—';
+
+    let tracker = '<p style="color: var(--gray-500); margin: 0 0 8px;">Not enrolled in a cadence. Leads are enrolled when their campaign (with a cadence) is distributed.</p>';
+    if (t) {
+        const total = (t.steps || []).length;
+        const done = Math.min(t.stepIndex || 0, total);
+        const next = t.steps && t.steps[t.stepIndex];
+        const steps = (t.steps || []).map((st, i) => `
+            <li class="${i < done ? 'done' : (i === done && t.state !== 'Completed' ? 'current' : '')}">
+                <span>Day ${st.day}</span>${st.type}: ${st.subject}
+            </li>`).join('');
+        const hist = (t.history || []).slice(-5).reverse().map(h => `
+            <li><span>${new Date(h.at).toLocaleDateString()}</span><b>${h.action}</b>${h.note ? ' — ' + h.note : ''}</li>`).join('');
+        tracker = `
+        <div class="review-row"><span class="review-label">Cadence:</span><span class="review-value">${t.cadenceName}</span></div>
+        <div class="review-row"><span class="review-label">State:</span><span class="review-value"><span class="badge ${stateCls[t.state] || ''}">${t.state}</span></span></div>
+        <div class="review-row"><span class="review-label">Progress:</span><span class="review-value">${done} of ${total} steps issued</span></div>
+        ${t.state === 'Running' && next ? `<div class="review-row"><span class="review-label">Next step:</span><span class="review-value">${next.type} — due ${fmt(t.nextStepDue)}</span></div>` : ''}
+        <div class="cadence-progress"><i style="width:${total ? Math.round(done / total * 100) : 0}%"></i></div>
+        <details class="cadence-details"><summary>Steps</summary><ol class="cadence-steps">${steps}</ol></details>
+        ${hist ? `<details class="cadence-details"><summary>History</summary><ul class="cadence-history">${hist}</ul></details>` : ''}`;
+    }
+
     el.innerHTML = `
-        <div class="review-row">
-            <span class="review-label">Cadence State:</span>
-            <span class="review-value">
-                <span class="badge ${removed ? 'badge-closed' : 'badge-active'}">${removed ? 'Removed from Cadence' : 'Enrolled'}</span>
-            </span>
-        </div>
+        ${tracker}
         ${stamp ? `<div class="review-row"><span class="review-label">Removed On:</span><span class="review-value">${stamp}</span></div>` : ''}
         <div style="margin-top: 12px;">
             <button class="btn-sm ${removed ? 'btn-secondary' : 'btn-primary'}" onclick="toggleCadence(${lead.id}, ${!removed})">
                 ${removed ? '↩️ Re-enroll in Cadence' : '⏹️ Remove from Cadence'}
             </button>
         </div>
-        <p style="margin-top: 10px; font-size: 12px; color: var(--gray-500);">Cadence engine runs outside this app (§11.3); this tracks the removal flag &amp; stamp (§11.2).</p>
+        <p style="margin-top: 10px; font-size: 12px; color: var(--gray-500);">Paused automatically while the lead is On Hold / Pending Info or has an open opportunity; removed when a meeting is scheduled or the lead closes (§11.3).</p>
     `;
 }
 
@@ -4635,6 +4681,52 @@ const OPP_STAGES = ['1 - Discovery', '2 - Solutioning', '3 - Closing', '4 - Comm
 /**
  * View opportunity detail page - Comprehensive layout with all fields
  */
+function renderWallOffBanner(opp) {
+    const el = document.getElementById('oppWallOffBanner');
+    if (!el) return;
+    const info = automationManager ? automationManager.getWallOffBanner(opp, allOpportunities, allProspects) : null;
+    if (!info) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    const lines = [];
+    if (info.accountWalled) lines.push('This advisor is <b>walled off</b> at the account level.');
+    if (info.others.length) {
+        lines.push(`Wall-off has been triggered on ${info.others.length === 1 ? 'another opportunity' : info.others.length + ' other opportunities'} for this advisor: ` +
+            info.others.map(o => `<a href="#" onclick="viewOpportunityDetail(${o.id}); return false;">${o.name}</a> (${o.recordType}, ${o.stageName})`).join(', ') + '.');
+    }
+    el.innerHTML = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="M12 8v4M12 16h.01"/></svg>
+        <div><strong>Compliance wall-off</strong><div>${lines.join('<br>')} Do not share information across these opportunities.</div></div>`;
+    el.style.display = 'flex';
+}
+
+async function runCadenceStepsNow() {
+    const out = document.getElementById('adminJobResult');
+    try {
+        const r = await cadenceManager.processDueSteps();
+        await loadAllData();
+        const msg = `Cadence run complete: ${r.created} task(s) created, ${r.completed} cadence(s) completed.`;
+        if (out) out.innerHTML = `<div class="admin-result-ok">${msg}</div>`;
+        toastManager.success(msg, 'Cadence');
+    } catch (e) {
+        console.error(e);
+        toastManager.error('Cadence run failed: ' + e.message);
+    }
+}
+
+async function runBDForCleanup() {
+    const out = document.getElementById('adminJobResult');
+    try {
+        const r = await automationManager.dedupeBDForRelationships();
+        const name = id => { const p = allProspects.find(x => x.id === id); return p ? `${p.firstName} ${p.lastName}` : `Account ${id}`; };
+        const rows = r.marked.map(m => `<tr><td>${name(m.accountId)}</td><td>${m.relatedAccountName}</td><td>${m.startDate || '—'}</td><td><span class="badge ${m.priorFirm === 'BD Yes' ? 'badge-active' : 'badge-draft'}">${m.priorFirm}</span></td></tr>`).join('');
+        if (out) out.innerHTML = `
+            <div class="admin-result-ok">Examined ${r.examined} integration "BD For" record(s) across ${r.advisors} advisor(s): kept ${r.kept} current, marked ${r.marked.length} older duplicate(s).</div>
+            ${rows ? `<table class="data-table"><thead><tr><th>Advisor</th><th>Firm</th><th>Start date</th><th>Prior Firm</th></tr></thead><tbody>${rows}</tbody></table>` : ''}`;
+        toastManager.success(`${r.marked.length} duplicate relationship(s) marked`, 'BD-For Cleanup');
+    } catch (e) {
+        console.error(e);
+        toastManager.error('BD-For cleanup failed: ' + e.message);
+    }
+}
+
 async function viewOpportunityDetail(opportunityId) {
     try {
         currentOpportunityId = opportunityId;
@@ -4647,6 +4739,9 @@ async function viewOpportunityDetail(opportunityId) {
         // Header
         document.getElementById('oppDetailName').textContent = opp.name;
         document.getElementById('oppDetailSubtitle').textContent = `${opp.recordType} Opportunity • ${account ? account.firmName : ''}`;
+
+        // Wall-off banner (§15.2)
+        renderWallOffBanner(opp);
 
         // Stage strip
         renderOppStageStrip(opp);

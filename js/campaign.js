@@ -437,6 +437,7 @@ class CampaignManager {
 
         let distributedCount = 0;
         const failures = [];
+        const createdLeadIds = []; // for the cadence finish step (§8.5)
         let memberIndex = 0;
 
         for (const userId in quotas) {
@@ -448,7 +449,8 @@ class CampaignManager {
                     const person = await this.db.get('personAccounts', member.personAccountId);
                     if (!person) throw new Error('Person not found');
                     // Create Lead and mark this pooled member Distributed + linked (§6.1, §8.3).
-                    await this.createLeadFromMember(campaign, person, member, null, parseInt(userId));
+                    const newLead = await this.createLeadFromMember(campaign, person, member, null, parseInt(userId));
+                    if (newLead && newLead.id != null) createdLeadIds.push(newLead.id);
                     distributedCount++;
                 } catch (e) {
                     console.error('Distribution failed for member', member.id, e);
@@ -460,14 +462,25 @@ class CampaignManager {
 
         await this.refreshMemberCount(campaignId);
 
+        // Cadence assignment finish step (Blueprint §8.5): distributed leads are
+        // enrolled in the campaign's cadence.
+        let cadence = { enrolled: 0 };
+        if (campaign.cadence && createdLeadIds.length && typeof cadenceManager !== 'undefined' && cadenceManager) {
+            cadence = await cadenceManager.enroll(createdLeadIds, campaign.cadence, `Distributed from "${campaign.name}"`);
+            // Issue the day-0 step now rather than at the next app start.
+            if (cadence.enrolled) await cadenceManager.processDueSteps();
+        }
+
         // Completion summary (Blueprint §8.6) — logged in lieu of email.
         console.log('=== DISTRIBUTION COMPLETION (Blueprint §8.6) ===');
         console.log(`Subject: Leads Distributed Successfully - ${campaign.name}`);
         console.log(`Distributed ${distributedCount} of ${pool.length} pooled members.` +
-            (failures.length ? ` ${failures.length} failed.` : ''));
+            (failures.length ? ` ${failures.length} failed.` : '') +
+            (cadence.enrolled ? ` ${cadence.enrolled} enrolled in cadence "${campaign.cadence}".` : ''));
         console.log('================================================');
 
-        return { distributed: distributedCount, total: pool.length, failed: failures.length, errors: failures };
+        return { distributed: distributedCount, total: pool.length, failed: failures.length, errors: failures,
+                 cadenceEnrolled: cadence.enrolled };
     }
 
     /**
@@ -734,7 +747,9 @@ class CampaignManager {
                         cadenceReenroll.push(lead.id);
                     }
 
-                    await this.db.update('leads', updatedLead);
+                    // Re-entrancy flag (Blueprint §8.4 step 1, §12): the bulk job's own
+                    // writes must not fire the lead cadence rules.
+                    await this.db.withHooksSuspended(() => this.db.update('leads', updatedLead));
 
                     // Do NOT create or delete members (Blueprint §8.4 step 4)
                     // Member already exists and keeps its LeadId
@@ -772,9 +787,19 @@ class CampaignManager {
             }
         }
 
+        // Cadence finish step (Blueprint §8.5): redistributed leads keep their
+        // tracker under the new owner; leads cleared from "removed" are re-enrolled.
+        const redistCampaign = await this.getCampaign(leads[0].campaignId);
+        if (redistCampaign && redistCampaign.cadence && typeof cadenceManager !== 'undefined' && cadenceManager) {
+            await cadenceManager.reassign(successes.filter(id => !cadenceReenroll.includes(id)));
+            if (cadenceReenroll.length) {
+                await cadenceManager.enroll(cadenceReenroll, redistCampaign.cadence, 'Re-enrolled after redistribution');
+            }
+        }
+
         // Simulate email notification (Blueprint §8.6)
         // In production, this would send an actual email via email service
-        const emailSubject = `Leads Re-Distributed Successfully - ${(await this.getCampaign(leads[0].campaignId)).name}`;
+        const emailSubject = `Leads Re-Distributed Successfully - ${redistCampaign ? redistCampaign.name : ''}`;
         const emailBody = this.generateRedistributionEmail(successes.length, failures, cadenceReenroll);
 
         console.log('=== REDISTRIBUTION COMPLETION EMAIL (Blueprint §8.6) ===');

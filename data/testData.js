@@ -15,9 +15,13 @@ async function loadTestData() {
 
     if (!confirm(message)) return;
 
+    // Seeding writes records directly; background rules (cadence, auto case
+    // creation, group propagation) must not fire while it runs.
+    db.hooksSuspended++;
     try {
         // Clear existing data
         await db.clearStore('campaigns');
+        if (db.db.objectStoreNames.contains('accountRelationships')) await db.clearStore('accountRelationships');
         await db.clearStore('campaignMembers');
         await db.clearStore('personAccounts');
         await db.clearStore('leads');
@@ -664,9 +668,74 @@ async function loadTestData() {
 
                     console.log('Created sample cases:', casesToCreate.length);
                 }
+
+                // Wall-off banner sample (Opportunity blueprint §15.2): flag one
+                // opportunity, then give the same advisor a second opportunity so
+                // its page shows the banner.
+                const seededOpps = await db.getAll('opportunities');
+                const flagged = seededOpps.find(o => o.recordType === 'AR' && o.account != null && o.stageName !== 'Closed - Joined');
+                if (flagged) {
+                    flagged.wallOffTriggered = true;
+                    await db.update('opportunities', flagged);
+                    const p = await db.get('personAccounts', flagged.account);
+                    await db.add('opportunities', {
+                        name: `${p ? p.firstName + ' ' + p.lastName : 'Advisor'} - ISAR`,
+                        recordType: 'ISAR',
+                        account: flagged.account,
+                        stageName: '1 - Discovery',
+                        ownerId: flagged.ownerId,
+                        closeDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
+                        wallOffTriggered: false,
+                        createdDate: new Date().toISOString(),
+                        lastModifiedDate: new Date().toISOString()
+                    });
+                    console.log('Seeded wall-off sample on account', flagged.account);
+                }
             } catch (oppErr) {
                 console.error('Failed to seed opportunities:', oppErr);
             }
+        }
+
+        // BD For / Prior Firm relationships (Opportunity blueprint §15.1), with
+        // deliberate duplicates so the cleanup has something to do.
+        if (db.db.objectStoreNames.contains('accountRelationships')) {
+            const allP = await db.getAll('personAccounts');
+            const day = 86400000;
+            const firms = ['Ameriprise', 'Edward Jones', 'LPL Financial', 'Morgan Stanley', 'Merrill Lynch', 'Wells Fargo Advisors'];
+            let relCount = 0;
+            for (let i = 0; i < Math.min(8, allP.length); i++) {
+                const p = allP[i];
+                const startDate = new Date(Date.now() - (400 + i * 30) * day).toISOString().split('T')[0];
+                const prior = firms[(i + 2) % firms.length];
+                // Current BD (newest) + 1–2 older duplicate loads of the integration
+                const loads = [
+                    { firm: p.firmName || firms[i % firms.length], start: new Date(Date.now() - 90 * day).toISOString().split('T')[0], age: 2 },
+                    { firm: prior, start: startDate, age: 40 + i }
+                ];
+                if (i % 2 === 0) loads.push({ firm: prior, start: startDate, age: 120 + i });
+                for (const l of loads) {
+                    await db.add('accountRelationships', {
+                        accountId: p.id,
+                        relatedAccountName: l.firm,
+                        role: 'BD For',
+                        startDate: l.start,
+                        priorFirm: null,
+                        createdBy: 'Integration User',
+                        lastModifiedDate: new Date(Date.now() - l.age * day).toISOString()
+                    });
+                    relCount++;
+                }
+                // Half the advisors also have a matching Prior Firm record → 'BD Yes'
+                if (i % 2 === 0) {
+                    await db.add('accountRelationships', {
+                        accountId: p.id, relatedAccountName: prior, role: 'Prior Firm',
+                        startDate, priorFirm: null, createdBy: 'Integration User',
+                        lastModifiedDate: new Date(Date.now() - 200 * day).toISOString()
+                    });
+                    relCount++;
+                }
+            }
+            console.log('Seeded account relationships:', relCount);
         }
 
         toastManager.success(
@@ -678,5 +747,7 @@ async function loadTestData() {
     } catch (error) {
         console.error('Failed to load test data:', error);
         toastManager.error('Failed to load test data: ' + error.message, 'Error');
+    } finally {
+        db.hooksSuspended--;
     }
 }

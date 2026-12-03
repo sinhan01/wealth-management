@@ -161,10 +161,37 @@ function filterAppLauncher(query) {
 
 /**
  * Perform Global Search
+ *
+ * Searches the records app.js already holds in memory (allLeads,
+ * allOpportunities, allLoans, allCases), using the field names those
+ * records really have. A person's name comes from allProspects via the
+ * record's link: lead.relatedAccountId, opp.account, loan.advisorId,
+ * case.accountId. Every word typed must appear somewhere in the record,
+ * so "jane smith" or "smith app-1000" both work.
  */
 let searchTimeout;
+let lastSearchResults = [];
+
+function searchPersonName(personId) {
+    if (personId == null || typeof allProspects === 'undefined' || !Array.isArray(allProspects)) return '';
+    const p = allProspects.find(x => x.id === personId);
+    return p ? `${p.firstName || ''} ${p.lastName || ''}`.trim() : '';
+}
+
+function searchEscape(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function searchMatches(words, fields) {
+    const haystack = fields.filter(f => f != null && f !== '').join(' ').toLowerCase();
+    return words.every(w => haystack.includes(w));
+}
+
 function performGlobalSearch(query) {
     clearTimeout(searchTimeout);
+    lastSearchResults = [];   // stale results must not open on Enter while typing
 
     const resultsDiv = document.getElementById('searchResults');
 
@@ -174,78 +201,65 @@ function performGlobalSearch(query) {
     }
 
     searchTimeout = setTimeout(() => {
-        const results = {
-            leads: [],
-            opportunities: [],
-            loans: [],
-            cases: []
-        };
+        const words = query.toLowerCase().trim().split(/\s+/);
+        const results = { leads: [], opportunities: [], loans: [], cases: [] };
 
-        const lowerQuery = query.toLowerCase();
-
-        // Search Leads
+        // Leads: the lead carries its own name copy; fall back to the person
         if (typeof allLeads !== 'undefined' && Array.isArray(allLeads)) {
             allLeads.forEach(lead => {
-                if (typeof allProspects !== 'undefined' && Array.isArray(allProspects)) {
-                    const prospect = allProspects.find(p => p.id === lead.prospectId);
-                    if (prospect) {
-                        const name = prospect.name.toLowerCase();
-                        const leadNumber = (lead.leadNumber || '').toLowerCase();
-                        if (name.includes(lowerQuery) || leadNumber.includes(lowerQuery)) {
-                            results.leads.push({
-                                id: lead.id,
-                                title: prospect.name,
-                                meta: `Lead ${lead.leadNumber} • ${lead.status}`,
-                                type: 'lead'
-                            });
-                        }
-                    }
+                const ownName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim();
+                const personName = searchPersonName(lead.relatedAccountId);
+                const title = personName || ownName || `Lead ${lead.id}`;
+                if (searchMatches(words, [ownName, personName, lead.email, lead.campaignName, lead.leadStatus, lead.recordType])) {
+                    results.leads.push({
+                        id: lead.id,
+                        title,
+                        meta: [lead.leadStatus || lead.status, lead.campaignName].filter(Boolean).join(' • '),
+                        type: 'lead'
+                    });
                 }
             });
         }
 
-        // Search Opportunities
+        // Opportunities
         if (typeof allOpportunities !== 'undefined' && Array.isArray(allOpportunities)) {
             allOpportunities.forEach(opp => {
-                const name = (opp.accountName || '').toLowerCase();
-                const oppNumber = (opp.opportunityNumber || '').toLowerCase();
-                if (name.includes(lowerQuery) || oppNumber.includes(lowerQuery)) {
+                const personName = searchPersonName(opp.account);
+                if (searchMatches(words, [opp.name, personName, opp.stageName, opp.recordType])) {
                     results.opportunities.push({
                         id: opp.id,
-                        title: opp.accountName,
-                        meta: `Opp ${opp.opportunityNumber} • ${opp.stage}`,
+                        title: opp.name || personName || `Opportunity ${opp.id}`,
+                        meta: [personName && personName !== opp.name ? personName : '', opp.stageName, opp.recordType].filter(Boolean).join(' • '),
                         type: 'opportunity'
                     });
                 }
             });
         }
 
-        // Search Loans
+        // Loans: loan.name is the application number (e.g. APP-100001)
         if (typeof allLoans !== 'undefined' && Array.isArray(allLoans)) {
             allLoans.forEach(loan => {
-                const borrowerName = (loan.borrowerName || '').toLowerCase();
-                const loanNumber = (loan.loanNumber || '').toLowerCase();
-                if (borrowerName.includes(lowerQuery) || loanNumber.includes(lowerQuery)) {
+                const advisorName = searchPersonName(loan.advisorId);
+                if (searchMatches(words, [loan.name, advisorName, loan.status, loan.loanType])) {
                     results.loans.push({
                         id: loan.id,
-                        title: loan.borrowerName,
-                        meta: `Loan ${loan.loanNumber} • ${loan.status}`,
+                        title: advisorName || loan.name || `Loan ${loan.id}`,
+                        meta: [advisorName ? loan.name : '', loan.status, loan.loanType].filter(Boolean).join(' • '),
                         type: 'loan'
                     });
                 }
             });
         }
 
-        // Search Cases
+        // Cases
         if (typeof allCases !== 'undefined' && Array.isArray(allCases)) {
             allCases.forEach(caseItem => {
-                const candidateName = (caseItem.candidateName || '').toLowerCase();
-                const caseNumber = (caseItem.caseNumber || '').toLowerCase();
-                if (candidateName.includes(lowerQuery) || caseNumber.includes(lowerQuery)) {
+                const advisorName = searchPersonName(caseItem.accountId);
+                if (searchMatches(words, [caseItem.caseNumber, caseItem.subject, advisorName, caseItem.status, caseItem.caseType])) {
                     results.cases.push({
                         id: caseItem.id,
-                        title: caseItem.candidateName,
-                        meta: `Case ${caseItem.caseNumber} • ${caseItem.status}`,
+                        title: advisorName || caseItem.subject || caseItem.caseNumber || `Case ${caseItem.id}`,
+                        meta: [caseItem.caseNumber, caseItem.status].filter(Boolean).join(' • '),
                         type: 'case'
                     });
                 }
@@ -253,93 +267,56 @@ function performGlobalSearch(query) {
         }
 
         renderSearchResults(results);
-    }, 300);
+    }, 200);
 }
+
+const SEARCH_ICONS = {
+    lead: '<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5z"/><path d="M14 2v6h6M16 13H8M16 17H8"/>',
+    opportunity: '<path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',
+    loan: '<rect width="20" height="14" x="2" y="5" rx="2"/><path d="M2 10h20"/>',
+    case: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
+};
 
 /**
  * Render Search Results
+ * Results are kept in lastSearchResults and clicked by index, so the
+ * record id keeps its real type (IndexedDB keys are numbers).
  */
 function renderSearchResults(results) {
     const resultsDiv = document.getElementById('searchResults');
+    lastSearchResults = [];
     let html = '';
 
-    const totalResults = results.leads.length + results.opportunities.length +
-                        results.loans.length + results.cases.length;
+    const sections = [
+        ['Leads', results.leads],
+        ['Opportunities', results.opportunities],
+        ['Loans', results.loans],
+        ['Cases', results.cases]
+    ];
+    const totalResults = sections.reduce((n, [, items]) => n + items.length, 0);
 
     if (totalResults === 0) {
         html = '<div class="search-no-results">No results found</div>';
     } else {
-        // Leads
-        if (results.leads.length > 0) {
+        sections.forEach(([label, items]) => {
+            if (!items.length) return;
+            const more = items.length > 5 ? ` <span class="search-result-more">${items.length}</span>` : '';
             html += '<div class="search-result-section">';
-            html += '<div class="search-result-header">Leads</div>';
-            results.leads.slice(0, 5).forEach(item => {
+            html += `<div class="search-result-header">${label}${more}</div>`;
+            items.slice(0, 5).forEach(item => {
+                const index = lastSearchResults.push(item) - 1;
                 html += `
-                    <div class="search-result-item" onclick="navigateToSearchResult('${item.type}', '${item.id}')">
-                        <div class="search-result-icon">📋</div>
+                    <div class="search-result-item" onclick="navigateToSearchResult(${index})">
+                        <div class="search-result-icon"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${SEARCH_ICONS[item.type]}</svg></div>
                         <div class="search-result-content">
-                            <div class="search-result-title">${item.title}</div>
-                            <div class="search-result-meta">${item.meta}</div>
+                            <div class="search-result-title">${searchEscape(item.title)}</div>
+                            <div class="search-result-meta">${searchEscape(item.meta)}</div>
                         </div>
                     </div>
                 `;
             });
             html += '</div>';
-        }
-
-        // Opportunities
-        if (results.opportunities.length > 0) {
-            html += '<div class="search-result-section">';
-            html += '<div class="search-result-header">Opportunities</div>';
-            results.opportunities.slice(0, 5).forEach(item => {
-                html += `
-                    <div class="search-result-item" onclick="navigateToSearchResult('${item.type}', '${item.id}')">
-                        <div class="search-result-icon">💰</div>
-                        <div class="search-result-content">
-                            <div class="search-result-title">${item.title}</div>
-                            <div class="search-result-meta">${item.meta}</div>
-                        </div>
-                    </div>
-                `;
-            });
-            html += '</div>';
-        }
-
-        // Loans
-        if (results.loans.length > 0) {
-            html += '<div class="search-result-section">';
-            html += '<div class="search-result-header">Loans</div>';
-            results.loans.slice(0, 5).forEach(item => {
-                html += `
-                    <div class="search-result-item" onclick="navigateToSearchResult('${item.type}', '${item.id}')">
-                        <div class="search-result-icon">🏦</div>
-                        <div class="search-result-content">
-                            <div class="search-result-title">${item.title}</div>
-                            <div class="search-result-meta">${item.meta}</div>
-                        </div>
-                    </div>
-                `;
-            });
-            html += '</div>';
-        }
-
-        // Cases
-        if (results.cases.length > 0) {
-            html += '<div class="search-result-section">';
-            html += '<div class="search-result-header">Cases</div>';
-            results.cases.slice(0, 5).forEach(item => {
-                html += `
-                    <div class="search-result-item" onclick="navigateToSearchResult('${item.type}', '${item.id}')">
-                        <div class="search-result-icon">📂</div>
-                        <div class="search-result-content">
-                            <div class="search-result-title">${item.title}</div>
-                            <div class="search-result-meta">${item.meta}</div>
-                        </div>
-                    </div>
-                `;
-            });
-            html += '</div>';
-        }
+        });
     }
 
     resultsDiv.innerHTML = html;
@@ -349,25 +326,38 @@ function renderSearchResults(results) {
 /**
  * Navigate to Search Result
  */
-function navigateToSearchResult(type, id) {
+function navigateToSearchResult(index) {
+    const item = lastSearchResults[index];
     document.getElementById('searchResults').classList.remove('active');
     document.getElementById('globalSearch').value = '';
+    if (!item) return;
 
-    switch(type) {
+    switch (item.type) {
         case 'lead':
-            viewLeadDetail(id);
+            viewLeadDetail(item.id);
             break;
         case 'opportunity':
-            viewOpportunityDetail(id);
+            viewOpportunityDetail(item.id);
             break;
         case 'loan':
-            viewLoanDetail(id);
+            viewLoanDetail(item.id);
             break;
         case 'case':
-            viewCaseDetail(id);
+            viewCaseDetail(item.id);
             break;
     }
 }
+
+// Enter opens the first result, Escape closes the list
+document.addEventListener('keydown', function(e) {
+    if (!e.target || e.target.id !== 'globalSearch') return;
+    if (e.key === 'Enter' && lastSearchResults.length) {
+        e.preventDefault();
+        navigateToSearchResult(0);
+    } else if (e.key === 'Escape') {
+        document.getElementById('searchResults').classList.remove('active');
+    }
+});
 
 // Close search results when clicking outside
 document.addEventListener('click', function(e) {

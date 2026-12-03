@@ -2,13 +2,56 @@
  * IndexedDB Database Layer
  * Manages all data storage for the Wealth Advisor Recruitment application
  * Version: 5 (2026-11-29) - Added cases, examsRequested, caseTeamMembers, caseContactRoles stores
+ * Version: 6 (2026-12-03) - Added accountRelationships store (BD For / Prior Firm history)
+ *
+ * After-write hooks: other modules register `db.onAfterWrite(store, fn)` to run
+ * domain rules after a record is inserted or updated (the equivalent of the
+ * original record-triggered automation). `fn` receives { op, record, old }.
+ * Hooks never break the write itself: errors are logged and swallowed.
+ * `db.withHooksSuspended(fn)` runs bulk work without firing hooks (the
+ * blueprints' suppression flag, e.g. during distribution or test-data seeding).
  */
 
 class Database {
     constructor() {
         this.dbName = 'WealthAdvisorRecruitmentDB';
-        this.version = 5; // Incremented for case management stores
+        this.version = 6; // v6: accountRelationships store
         this.db = null;
+        this.hooks = {};          // storeName -> [fn]
+        this.hooksSuspended = 0;  // > 0 while suppressed
+    }
+
+    /**
+     * Register a hook that runs after a record in `storeName` is added or updated.
+     */
+    onAfterWrite(storeName, fn) {
+        (this.hooks[storeName] = this.hooks[storeName] || []).push(fn);
+    }
+
+    hasHooks(storeName) {
+        return this.hooksSuspended === 0 && !!(this.hooks[storeName] && this.hooks[storeName].length);
+    }
+
+    /**
+     * Run `fn` with hooks suppressed (nesting-safe).
+     */
+    async withHooksSuspended(fn) {
+        this.hooksSuspended++;
+        try {
+            return await fn();
+        } finally {
+            this.hooksSuspended--;
+        }
+    }
+
+    async _runHooks(storeName, event) {
+        for (const fn of this.hooks[storeName] || []) {
+            try {
+                await fn(event);
+            } catch (e) {
+                console.error(`After-write hook on "${storeName}" failed:`, e);
+            }
+        }
     }
 
     /**
@@ -193,6 +236,14 @@ class Database {
                     contactRoleStore.createIndex('contactId', 'contactId', { unique: false });
                     contactRoleStore.createIndex('role', 'role', { unique: false });
                 }
+
+                // Account–Account Relationships (Opportunity blueprint §5.6 "ARC"):
+                // BD For / Prior Firm history between an advisor and a firm (§15.1)
+                if (!db.objectStoreNames.contains('accountRelationships')) {
+                    const relStore = db.createObjectStore('accountRelationships', { keyPath: 'id', autoIncrement: true });
+                    relStore.createIndex('accountId', 'accountId', { unique: false });
+                    relStore.createIndex('role', 'role', { unique: false });
+                }
             };
         });
     }
@@ -201,7 +252,7 @@ class Database {
      * Generic method to add a record
      */
     async add(storeName, data) {
-        return new Promise((resolve, reject) => {
+        const id = await new Promise((resolve, reject) => {
             const transaction = this.db.transaction([storeName], 'readwrite');
             const store = transaction.objectStore(storeName);
             const request = store.add(data);
@@ -209,6 +260,10 @@ class Database {
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
         });
+        if (this.hasHooks(storeName)) {
+            await this._runHooks(storeName, { op: 'insert', record: { ...data, id }, old: null });
+        }
+        return id;
     }
 
     /**
@@ -271,7 +326,10 @@ class Database {
      * Generic method to update a record
      */
     async update(storeName, data) {
-        return new Promise((resolve, reject) => {
+        const withHooks = this.hasHooks(storeName) && data && data.id != null;
+        const old = withHooks ? await this.get(storeName, data.id).catch(() => null) : null;
+
+        const result = await new Promise((resolve, reject) => {
             const transaction = this.db.transaction([storeName], 'readwrite');
             const store = transaction.objectStore(storeName);
             const request = store.put(data);
@@ -279,6 +337,10 @@ class Database {
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
         });
+        if (withHooks) {
+            await this._runHooks(storeName, { op: old ? 'update' : 'insert', record: { ...data }, old });
+        }
+        return result;
     }
 
     /**
